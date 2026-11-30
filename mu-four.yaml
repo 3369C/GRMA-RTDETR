@@ -1,0 +1,64 @@
+# Ultralytics YOLO 🚀, AGPL-3.0 license
+# Ablation Experiment: RT-DETR + MuSFBK + ASF-Four-Head
+
+# Parameters
+nc: 80  # number of classes（消融实验时请记得修改为你自己的工业缺陷类别数）
+scales: 
+  l: [1.00, 1.00, 1024]
+
+# 1. 严格保持标准 RT-DETR 主干不动
+backbone:
+  # [from, repeats, module, args]
+  - [-1, 1, ConvNormLayer, [32, 3, 2, None, False, 'relu']] # 0-P1/2
+  - [-1, 1, ConvNormLayer, [32, 3, 1, None, False, 'relu']] # 1
+  - [-1, 1, ConvNormLayer, [64, 3, 1, None, False, 'relu']] # 2
+  - [-1, 1, nn.MaxPool2d, [3, 2, 1]] # 3-P2/4
+  
+  # HGNetv2 / BasicBlock 保持原样
+  - [-1, 1, Blocks, [64, BasicBlock, 3, 2, 'relu']] # 4-P3/8
+  - [-1, 1, Blocks, [128, BasicBlock, 4, 3, 'relu']] # 5-P4/16
+  - [-1, 1, Blocks, [256, BasicBlock, 6, 4, 'relu']] # 6-P4/16
+  - [-1, 1, Blocks, [512, BasicBlock, 3, 5, 'relu']] # 7-P5/32
+
+# 2. 局部融合与精细检测网络（仅嵌入 MuSFBK 与 ASF-Four-Head）
+head:
+  # 保持原版 RT-DETR 核心编码器不变，不引入 GAMSA
+  - [-1, 1, Conv, [256, 1, 1, None, 1, 1, False]]  # 8 input_proj.2
+  - [-1, 1, AIFI, [1024, 8]]                       # 9 (保持标准 AIFI)
+  - [-1, 1, Conv, [256, 1, 1]]                      # 10, Y5
+
+  # ---- Top-Down 融合阶段：引入 MuSFBK (Conv3XCC3) ----
+  - [-1, 1, nn.Upsample, [None, 2, 'nearest']]     # 11
+  - [6, 1, Conv, [256, 1, 1, None, 1, 1, False]]    # 12 input_proj.1
+  - [[-2, -1], 1, Concat, [1]]                     # 13
+  - [-1, 3, Conv3XCC3, [256, 0.5]]                  # 14 👈 改进点1：RepC3 替换为 MuSFBK 
+  - [-1, 1, Conv, [256, 1, 1]]                      # 15, Y4
+
+  - [-1, 1, nn.Upsample, [None, 2, 'nearest']]     # 16
+  - [5, 1, Conv, [256, 1, 1, None, 1, 1, False]]    # 17 input_proj.0
+  - [[-2, -1], 1, Concat, [1]]                     # 18
+  - [-1, 3, Conv3XCC3, [256, 0.5]]                  # 19 👈 改进点1：RepC3 替换为 MuSFBK (输出P3特征)
+
+  # ---- Bottom-Up 融合阶段：引入 MuSFBK (Conv3XCC3) ----
+  - [-1, 1, Conv, [256, 3, 2]]                      # 20
+  - [[-1, 15], 1, Concat, [1]]                     # 21
+  - [-1, 3, Conv3XCC3, [256, 0.5]]                  # 22 👈 改进点1：RepC3 替换为 MuSFBK (输出P4特征)
+
+  - [-1, 1, Conv, [256, 3, 2]]                      # 23
+  - [[-1, 10], 1, Concat, [1]]                     # 24
+  - [-1, 3, Conv3XCC3, [256, 0.5]]                  # 25 👈 改进点1：RepC3 替换为 MuSFBK (输出P5特征)
+
+  # ---- 构造第 4 个尺度流：ASF-Four-Head 核心支撑 ----
+  # 提取多尺度尺度序列，结合注意力机制，生成专为微小/不规则缺陷服务的第4路精细特征
+  - [[5, 6, 8], 1, ScalSeq, [256]]                  # 26 尺度序列提取
+  - [[19, -1], 1, asf_attention_model, []]          # 27 👈 改进点2：ASF注意力融合 (结合P3与尺度序列)
+  - [-1, 1, nn.Upsample, [None, 2, 'nearest']]     # 28 
+  - [4, 1, Conv, [128, 1, 1, None, 1, 1, False]]    # 29 引入更浅层的 P2/P3 细粒度信息
+  - [[-1, -2], 1, Concat, [1]]                      # 30 
+  - [-1, 3, Conv3XCC3, [256, 0.5]]                  # 31 使用 MuSFBK 提纯
+  - [[4, 27, 22], 1, ScalSeq, [256]]                # 32 高阶尺度融合
+  - [[31, -1], 1, asf_attention_model, []]          # 33 👈 最终生成的第4路极细粒度特征图
+
+  # ---- ASF-Four-Head 最终预测解码头 ----
+  # 标准 RT-DETR 接收 3 个层级 [19, 22, 25]，此处增加第 4 路输入层 [-1] (即第33层)
+  - [[33, 19, 22, 25], 1, RTDETRDecoder, [nc, 256, 300, 4, 8, 3]] 

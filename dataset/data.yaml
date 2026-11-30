@@ -1,0 +1,11 @@
+# dataset path
+
+train: D:\BaiduNetdiskDownload\rt-shujuji\images\train
+val: D:\BaiduNetdiskDownload\rt-shujuji\images\val
+test:
+
+# number of classes
+nc: 5
+
+# class names
+names: ['dirty','injury','shortage','sprue','warping']
